@@ -3,7 +3,7 @@
 Disposable macOS VMs that run your GitHub Actions release jobs on a Mac you also work on.
 
 > [!WARNING]
-> carcer has not run a job on a real Mac yet. See [what has been
+> carcer has not run a job from GitHub yet. See [what has been
 > tried](#what-has-been-tried) before you trust it with yours.
 
 ```yaml
@@ -45,10 +45,12 @@ exactly what is promised, and what is not.
 | Part | State |
 | --- | --- |
 | Judging runs | Run against real workflow runs on GitHub |
-| Network rules | Evaluated by Softnet 0.26.0's own rule engine; never on a running guest |
-| Creating, driving and destroying VMs | Tested against a stand-in for `tart` |
+| Network rules | Probed from guests on a Mac with macOS 27, next to a guest without the rules: the Mac, its router and its Tailscale network answered only the latter. Not tried while a VPN carries the Mac's traffic |
+| Creating, driving and destroying VMs | Two at a time on that Mac, and once after carcer was killed: its VM runs on until carcer starts again, which destroys it |
+| Holding back a job that was not admitted | On that Mac, with a script in place of the Actions runner |
 | Receiving jobs from GitHub | Tested against a stand-in; never connected |
-| Running a job in a VM | **Never** |
+| Running a job from GitHub in a VM | **Never** |
+| Running without anyone logged in to the Mac | **Never** |
 
 ## Setting it up
 
