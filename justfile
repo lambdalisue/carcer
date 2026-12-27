@@ -19,7 +19,7 @@ fmt-check:
 lint:
     go vet ./...
     staticcheck ./...
-    shellcheck internal/tart/guest/*.sh
+    shellcheck internal/tart/guest/*.sh internal/tart/testdata/tart
 
 # Run the tests.
 test:
