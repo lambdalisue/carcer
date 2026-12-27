@@ -1,0 +1,51 @@
+#!/bin/bash
+# Stands in for tart: a VM is a directory under $FAKE_TART, and exec runs on the
+# host with the VM's directory as home.
+set -euo pipefail
+root=$FAKE_TART
+printf '%s\n' "$*" >>"$root/calls"
+fail() { [[ " ${FAKE_FAIL:-} " == *" $1 "* ]]; }
+command=$1
+shift
+if fail "$command"; then
+  echo "fake: $command failed" >&2
+  exit 1
+fi
+case $command in
+clone)
+  [[ -d $root/vms/$1 ]] || exit 1
+  cp -R "$root/vms/$1" "$root/vms/$2"
+  if fail clone-late; then exit 1; fi
+  ;;
+set) ;;
+run)
+  : >"$root/vms/$1/running"
+  while [[ -e $root/vms/$1/running ]]; do sleep 0.02; done
+  ;;
+exec)
+  [[ $1 == -i ]] && shift
+  name=$1
+  shift
+  [[ -e $root/vms/$name/running ]] || exit 1
+  [[ $1 == sudo ]] && exit 0
+  [[ $1 == /usr/bin/true ]] && exit 0
+  HOME=$root/vms/$name exec "$@"
+  ;;
+stop)
+  shift 2
+  rm "$root/vms/$1/running"
+  ;;
+delete)
+  [[ -d $root/vms/$1 ]] || exit 1
+  rm -rf "${root:?}/vms/$1"
+  ;;
+list)
+  sep=
+  printf '['
+  for vm in "$root"/vms/*/; do
+    printf '%s{"Source":"local","Name":"%s","Running":false}' "$sep" "$(basename "$vm")"
+    sep=,
+  done
+  printf ']'
+  ;;
+esac
