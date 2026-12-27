@@ -58,7 +58,7 @@ type Config struct {
 	Runners      Runners
 	Machines     Machines
 	Slots        Slots
-	JobTimeout   time.Duration // from the VM's creation to its destruction
+	JobTimeout   time.Duration // from a VM's creation to its destruction
 	StartTimeout time.Duration // for the VM to be given a job
 	Logger       *slog.Logger
 }
@@ -67,6 +67,9 @@ const (
 	lookupAttempts = 5
 	removeTimeout  = 30 * time.Second
 	bootRetryDelay = time.Minute
+	roomTimeout    = 2 * time.Hour // for a VM to come up at all
+	acquireDelay   = 30 * time.Second
+	acquireLimit   = 10 * time.Minute
 )
 
 var (
@@ -90,6 +93,8 @@ type Dispatcher struct {
 // task is one job on its way to a VM, and then that VM.
 type task struct {
 	cancel context.CancelCauseFunc
+	over   bool          // cancelled because its job ended
+	done   chan struct{} // closed when nothing is left of it
 	// request is the job the VM is running. It may differ from the one the
 	// VM was started for: GitHub hands a runner any job of the scale set.
 	request int64
@@ -119,17 +124,19 @@ func (d *Dispatcher) Scale(ctx context.Context, m *scaleset.RunnerScaleSetMessag
 	if m == nil {
 		return nil
 	}
+	for _, j := range m.JobStartedMessages {
+		d.jobStarted(ctx, j)
+	}
+	// Before the offers: a job that GitHub takes back and offers again is
+	// completed first, under the same request.
+	for _, j := range m.JobCompletedMessages {
+		d.jobCompleted(j)
+	}
 	for _, j := range m.JobAvailableMessages {
 		d.take(ctx, j.JobMessageBase, true)
 	}
 	for _, j := range m.JobAssignedMessages {
 		d.take(ctx, j.JobMessageBase, false)
-	}
-	for _, j := range m.JobStartedMessages {
-		d.jobStarted(ctx, j)
-	}
-	for _, j := range m.JobCompletedMessages {
-		d.jobCompleted(j)
 	}
 	return nil
 }
@@ -137,19 +144,26 @@ func (d *Dispatcher) Scale(ctx context.Context, m *scaleset.RunnerScaleSetMessag
 func (d *Dispatcher) take(ctx context.Context, j scaleset.JobMessageBase, acquire bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if _, ok := d.jobs[j.RunnerRequestID]; ok {
+	earlier, ok := d.jobs[j.RunnerRequestID]
+	if ok && !earlier.over {
 		return
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
-	t := &task{cancel: cancel, started: make(chan struct{})}
+	t := &task{cancel: cancel, started: make(chan struct{}), done: make(chan struct{})}
 	d.jobs[j.RunnerRequestID] = t
 	d.wg.Go(func() {
 		defer func() {
 			cancel(nil)
 			d.mu.Lock()
-			delete(d.jobs, j.RunnerRequestID)
+			if d.jobs[j.RunnerRequestID] == t {
+				delete(d.jobs, j.RunnerRequestID)
+			}
 			d.mu.Unlock()
+			close(t.done)
 		}()
+		if earlier != nil {
+			<-earlier.done
+		}
 		log := d.log(j)
 		if err := d.judge(ctx, j); err != nil {
 			log.Warn("refused", "reason", err)
@@ -193,20 +207,15 @@ func (d *Dispatcher) serve(ctx context.Context, log *slog.Logger, t *task, j sca
 	}
 	// Only now: a job that is acquired and left waiting is taken back.
 	if acquire {
-		got, err := d.Jobs.AcquireJobs(ctx, []int64{j.RunnerRequestID})
-		if err != nil {
+		if err := d.acquire(ctx, log, j.RunnerRequestID); err != nil {
 			return err
-		}
-		if !slices.Contains(got, j.RunnerRequestID) {
-			return errNotGiven
 		}
 	}
 
-	ctx, stop := context.WithTimeoutCause(ctx, d.JobTimeout, errTimeout)
-	defer stop()
+	giveUp := time.Now().Add(roomTimeout)
 	for {
 		err := d.attempt(ctx, log, t)
-		if err == nil || ctx.Err() != nil || t.hasJob() {
+		if err == nil || ctx.Err() != nil || t.hasJob() || time.Now().After(giveUp) {
 			return err
 		}
 		// Most likely other VMs hold the Mac's two places. The job stays
@@ -220,8 +229,33 @@ func (d *Dispatcher) serve(ctx context.Context, log *slog.Logger, t *task, j sca
 	}
 }
 
+// acquire outlasts a lost connection: the offer is not repeated.
+func (d *Dispatcher) acquire(ctx context.Context, log *slog.Logger, request int64) error {
+	giveUp := time.Now().Add(acquireLimit)
+	for {
+		got, err := d.Jobs.AcquireJobs(ctx, []int64{request})
+		if err == nil {
+			if !slices.Contains(got, request) {
+				return errNotGiven
+			}
+			return nil
+		}
+		if time.Now().After(giveUp) {
+			return err
+		}
+		log.Warn("the job could not be acquired", "reason", err, "retry_in", acquireDelay.String())
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-time.After(acquireDelay):
+		}
+	}
+}
+
 // attempt runs one VM until its job is over.
 func (d *Dispatcher) attempt(ctx context.Context, log *slog.Logger, t *task) error {
+	ctx, stop := context.WithTimeoutCause(ctx, d.JobTimeout, errTimeout)
+	defer stop()
 	name := tart.Prefix + strings.ToLower(rand.Text()[:10])
 	d.mu.Lock()
 	d.vms[name] = t
@@ -255,10 +289,15 @@ func (d *Dispatcher) attempt(ctx context.Context, log *slog.Logger, t *task) err
 	log.Info("starting a VM", "vm", name)
 	err = d.Machines.Run(ctx, name, jit)
 	if cause := context.Cause(ctx); cause != nil {
-		if errors.Is(cause, errOver) && errors.Is(err, context.Canceled) {
+		// Stopping the VM of a job that is over makes Run fail; only a VM
+		// that is still there is news.
+		if errors.Is(cause, errOver) && !errors.Is(err, tart.ErrLeftBehind) {
 			return nil
 		}
 		return errors.Join(cause, err)
+	}
+	if err == nil && !t.hasJob() {
+		return errNoJob // the runner also ends well when GitHub turns it away
 	}
 	return err
 }
@@ -295,12 +334,14 @@ func (d *Dispatcher) jobCompleted(j *scaleset.JobCompleted) {
 	defer d.mu.Unlock()
 	// The VM that ran it, whichever job that VM was started for.
 	if t, ok := d.vms[j.RunnerName]; ok && t.request == j.RunnerRequestID {
+		t.over = true
 		t.cancel(errOver)
 		return
 	}
 	// A job that ended without a runner: stop what was being prepared for it,
 	// unless that VM has meanwhile taken another job.
 	if t, ok := d.jobs[j.RunnerRequestID]; ok && t.request == 0 {
+		t.over = true
 		t.cancel(errOver)
 	}
 }

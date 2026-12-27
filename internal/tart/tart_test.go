@@ -3,9 +3,11 @@ package tart
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -140,9 +142,54 @@ func TestVMIsDestroyedWhateverGoesWrong(t *testing.T) {
 
 func TestAVMThatCannotBeDestroyedIsReported(t *testing.T) {
 	f := newFake(t, "")
+	if err := os.Mkdir(filepath.Join(f.root, "vms", jobVM), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("FAKE_FAIL", "delete")
-	if err := f.Run(context.Background(), jobVM, "x"); err == nil || !strings.Contains(err.Error(), "still there") {
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if err := f.destroy(ctx, jobVM); !errors.Is(err, ErrLeftBehind) {
 		t.Errorf("got %v", err)
+	}
+}
+
+func TestDeletionIsTriedAgain(t *testing.T) {
+	f := newFake(t, "")
+	if err := os.WriteFile(filepath.Join(f.root, "busy"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Run(context.Background(), jobVM, "x"); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.vms(); got != "golden" {
+		t.Errorf("VMs left: %s", got)
+	}
+}
+
+func TestAGuestCannotFillTheHostsMemory(t *testing.T) {
+	f := newFake(t, "head -c 200000000 /dev/zero")
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	if err := f.Run(context.Background(), jobVM, "x"); err != nil {
+		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&after)
+	if got := after.TotalAlloc - before.TotalAlloc; got > 20_000_000 {
+		t.Errorf("200 MB of output made carcer allocate %d MB", got/1_000_000)
+	}
+}
+
+func TestTheMacsOwnNetworksAreClosed(t *testing.T) {
+	addr := func(s string) net.Addr {
+		ip, n, err := net.ParseCIDR(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &net.IPNet{IP: ip, Mask: n.Mask}
+	}
+	got := hostNetworks([]net.Addr{addr("133.1.2.3/16"), addr("8.8.4.4/1"), addr("fe80::1/64")})
+	if want := "133.1.0.0/16 8.8.4.4/32"; strings.Join(got, " ") != want {
+		t.Errorf("got %v, want %s", got, want)
 	}
 }
 
@@ -167,12 +214,20 @@ func TestOnlyItsOwnVMsAreTouched(t *testing.T) {
 	}
 }
 
-// The runner here does what the real one does: it calls the hook before the
-// job and gives up when the hook fails.
+// The runner here does what the real one does with a job whose steps are all
+// marked always(): it cuts the hook off at the job's time limit, and runs the
+// steps whatever became of the hook.
 const hookedRunner = `
-export GITHUB_RUN_ID=42 CARCER_VERDICT_TIMEOUT=2
+export GITHUB_RUN_ID=42
 touch "$FAKE_TART/started"
-"$ACTIONS_RUNNER_HOOK_JOB_STARTED" && touch "$FAKE_TART/job-ran"
+"$ACTIONS_RUNNER_HOOK_JOB_STARTED" &
+hook=$!
+for ((i = 0; i < 10; i++)); do
+  kill -0 $hook 2>/dev/null || break
+  sleep 0.1
+done
+kill -KILL $hook 2>/dev/null
+touch "$FAKE_TART/job-ran"
 `
 
 func TestJobRunsOnlyWhenTheHostAdmitsThatRun(t *testing.T) {
@@ -186,8 +241,10 @@ func TestJobRunsOnlyWhenTheHostAdmitsThatRun(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFake(t, hookedRunner)
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
 			done := make(chan error, 1)
-			go func() { done <- f.Run(context.Background(), jobVM, "x") }()
+			go func() { done <- f.Run(ctx, jobVM, "x") }()
 			waitFor(t, func() bool { _, err := os.Stat(filepath.Join(f.root, "started")); return err == nil })
 			if c.allow != 0 {
 				if err := f.Allow(context.Background(), jobVM, c.allow); err != nil {

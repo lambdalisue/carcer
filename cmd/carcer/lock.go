@@ -3,8 +3,23 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"syscall"
 )
+
+// lockPath is next to the VMs, so that it covers every configuration that
+// would use them.
+func lockPath() (string, error) {
+	dir := os.Getenv("TART_HOME")
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		dir = filepath.Join(home, ".tart")
+	}
+	return filepath.Join(dir, "carcer.lock"), os.MkdirAll(dir, 0o700)
+}
 
 // lock keeps a second carcer from starting: it would take the VMs of the first
 // for leftovers and destroy them. The kernel lets go when the process ends,

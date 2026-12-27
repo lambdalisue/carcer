@@ -37,6 +37,10 @@ stop)
   ;;
 delete)
   [[ -d $root/vms/$1 ]] || exit 1
+  if [[ -e $root/busy ]]; then
+    rm "$root/busy"
+    exit 1
+  fi
   rm -rf "${root:?}/vms/$1"
   ;;
 list)

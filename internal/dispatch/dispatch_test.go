@@ -29,6 +29,8 @@ type world struct {
 	allowed  map[string]int64
 	removed  int
 	noRoom   int // VMs that still fail to start
+	offline  int // acquisitions that still fail
+	turnAway int // runners that still end without a job
 }
 
 // vms is locked: a VM may stop on a timer, with nothing ordering it after the read.
@@ -67,6 +69,10 @@ func (w *world) Admit(r policy.Run) error {
 func (w *world) AcquireJobs(_ context.Context, ids []int64) ([]int64, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.offline > 0 {
+		w.offline--
+		return nil, errors.New("the session is gone")
+	}
 	if w.taken {
 		return nil, nil
 	}
@@ -85,6 +91,11 @@ func (w *world) vmRun(ctx context.Context, name, _ string) error {
 		w.mu.Unlock()
 		return errors.New("the number of VMs exceeds the system limit")
 	}
+	if w.turnAway > 0 {
+		w.turnAway--
+		w.mu.Unlock()
+		return nil
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	w.live[name] = cancel
 	w.started = append(w.started, name)
@@ -94,7 +105,7 @@ func (w *world) vmRun(ctx context.Context, name, _ string) error {
 	w.mu.Lock()
 	delete(w.live, name)
 	w.mu.Unlock()
-	return ctx.Err()
+	return errors.New("tart exec: signal: killed")
 }
 
 func (w *world) Allow(_ context.Context, name string, run int64) error {
@@ -335,6 +346,78 @@ func TestAVMThatFindsNoRoomIsTriedAgain(t *testing.T) {
 		synctest.Wait()
 		if w.vms() != 1 || len(w.acquired) != 1 {
 			t.Errorf("%d VMs, acquired %v", w.vms(), w.acquired)
+		}
+	})
+}
+
+func TestALostConnectionDoesNotLoseTheJob(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newWorld()
+		w.runs[42], w.offline = "me", 3
+		d, ctx := start(t, w, 1)
+		send(t, d, ctx, available(job(1, 42)))
+		time.Sleep(5 * time.Minute)
+		synctest.Wait()
+		if w.vms() != 1 {
+			t.Error("the job was given up")
+		}
+	})
+}
+
+func TestARunnerGitHubTurnsAwayIsReplaced(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newWorld()
+		w.runs[42], w.turnAway = "me", 1
+		d, ctx := start(t, w, 1)
+		send(t, d, ctx, available(job(1, 42)))
+		time.Sleep(5 * time.Minute)
+		synctest.Wait()
+		if w.vms() != 1 || w.removed != 1 {
+			t.Errorf("%d VMs, %d runners removed", w.vms(), w.removed)
+		}
+	})
+}
+
+func TestAJobGitHubTakesBackAndOffersAgainRuns(t *testing.T) {
+	again := available(job(1, 42))
+	again.JobCompletedMessages = completed(job(1, 42), "").JobCompletedMessages
+	for name, messages := range map[string][]*scaleset.RunnerScaleSetMessage{
+		"in one message":  {again},
+		"in two messages": {completed(job(1, 42), ""), available(job(1, 42))},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := newWorld()
+				w.runs[42] = "me"
+				d, ctx := start(t, w, 1)
+				send(t, d, ctx, available(job(1, 42)))
+				for _, m := range messages {
+					if err := d.Scale(ctx, m); err != nil {
+						t.Fatal(err)
+					}
+				}
+				synctest.Wait()
+				if w.vms() != 1 || len(w.started) != 2 {
+					t.Errorf("%d VMs live, %d started", w.vms(), len(w.started))
+				}
+			})
+		})
+	}
+}
+
+func TestWaitingForRoomTakesNothingFromTheJobsTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newWorld()
+		w.runs[42], w.noRoom = "me", 50
+		d, ctx := start(t, w, 1)
+		send(t, d, ctx, available(job(1, 42)))
+		time.Sleep(51 * time.Minute)
+		synctest.Wait()
+		send(t, d, ctx, started(job(1, 42), w.started[0]))
+		time.Sleep(45 * time.Minute)
+		synctest.Wait()
+		if w.vms() != 1 {
+			t.Error("stopped before its own time was up")
 		}
 	})
 }

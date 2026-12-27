@@ -28,9 +28,6 @@ type Config struct {
 	VM         VM                `toml:"vm"`
 	Owners     []Owner           `toml:"owner"`
 	Workflows  []policy.Workflow `toml:"workflow"`
-
-	// LockFile is held while carcer serves.
-	LockFile string `toml:"-"`
 }
 
 // App is the GitHub App carcer acts as.
@@ -84,7 +81,6 @@ func Load(path string) (*Config, error) {
 		}
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	c.LockFile = path + ".lock"
 	for i := range c.Owners {
 		if c.Owners[i].RunnerGroup == "" {
 			c.Owners[i].RunnerGroup = "Default"

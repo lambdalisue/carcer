@@ -40,7 +40,11 @@ func serve(ctx context.Context, c *config.Config, log *slog.Logger) error {
 		Binary: c.VM.Tart, Golden: c.VM.Golden, CPUs: c.VM.CPUs, MemoryMB: c.VM.MemoryMB,
 		Closed: c.VM.ClosedNetworks, BootTimeout: bootTimeout,
 	}
-	unlock, err := lock(c.LockFile)
+	path, err := lockPath()
+	if err != nil {
+		return err
+	}
+	unlock, err := lock(path)
 	if err != nil {
 		return err
 	}

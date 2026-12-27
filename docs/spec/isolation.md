@@ -8,8 +8,9 @@ What a job can reach, and what is left of it.
   start.
 - A guest can open connections to the public internet on ports 80 and 443, and
   ask two public DNS resolvers. It cannot open one to the Mac, to private,
-  link-local or shared address ranges (which include Tailscale's), or to the
-  networks listed in `closed_networks`. Nothing outside can open a connection to
+  link-local or shared address ranges (which include Tailscale's), to a network
+  the Mac was on when the VM started, or to the networks listed in
+  `closed_networks`. Nothing outside can open a connection to
   the guest.
 - No directory, clipboard or audio device of the Mac is shared with a guest.
 - A guest receives a configuration that registers one runner for one job. The

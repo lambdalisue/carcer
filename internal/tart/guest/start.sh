@@ -10,19 +10,22 @@ mkdir -p "$dir"
 
 cat >"$dir/job-started.sh" <<'HOOK'
 #!/bin/bash
-# The runner calls this before any step of the job. A failure ends the job.
+# The runner's worker calls this before any step of the job. Failing is not
+# enough to refuse a job: the worker still runs its steps marked always(), and it
+# does so too when the job's own time limit cuts this script off. So the worker
+# is stopped while the verdict is out, and killed when it is not for this run.
+worker=$PPID
+kill -STOP "$worker" || exit 1
 verdict="$HOME/.carcer/verdict"
-for ((i = 0; i < ${CARCER_VERDICT_TIMEOUT:-180}; i++)); do
-  if [[ -f "$verdict" ]]; then
-    if [[ "$(<"$verdict")" == "${GITHUB_RUN_ID:-none}" ]]; then
-      exit 0
-    fi
-    echo "carcer: this Mac was asked to run another job" >&2
-    exit 1
-  fi
-  sleep 1
+until [[ -f "$verdict" ]]; do
+  kill -0 "$worker" 2>/dev/null || exit 1
+  sleep 0.2
 done
-echo "carcer: the host did not admit this job" >&2
+if [[ "$(<"$verdict")" == "${GITHUB_RUN_ID:-none}" ]]; then
+  kill -CONT "$worker"
+  exit 0
+fi
+kill -KILL "$worker"
 exit 1
 HOOK
 chmod 700 "$dir/job-started.sh"

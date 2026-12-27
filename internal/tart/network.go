@@ -1,6 +1,10 @@
 package tart
 
-import "strings"
+import (
+	"net"
+	"net/netip"
+	"strings"
+)
 
 // The guest asks a public resolver: the host's would answer with names of the
 // networks the host is on.
@@ -13,6 +17,25 @@ var closed = []string{
 	"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
 	"172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.168.0.0/16",
 	"198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
+}
+
+// hostNetworks returns the networks the Mac itself is on. Softnet closes the
+// private ones, but not an office or university network of public addresses,
+// nor the Mac's own address in it.
+func hostNetworks(addrs []net.Addr) []string {
+	var networks []string
+	for _, a := range addrs {
+		p, err := netip.ParsePrefix(a.String())
+		if err != nil || !p.Addr().Is4() {
+			continue // Softnet passes no IPv6 at all
+		}
+		// A VPN may claim half the internet. Close only the Mac's address then.
+		if p.Bits() < 8 {
+			p = netip.PrefixFrom(p.Addr(), 32)
+		}
+		networks = append(networks, p.Masked().String())
+	}
+	return networks
 }
 
 // networkRules returns Softnet's allow and block lists: web and DNS to the

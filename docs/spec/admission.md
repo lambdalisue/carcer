@@ -11,8 +11,8 @@ Which jobs carcer runs, and what happens to the others.
 - What GitHub's API says about the run counts, not what the job claims. When
   GitHub cannot be asked, the job is refused.
 - A refused job is not failed. It stays queued at GitHub until it is cancelled
-  or expires there. If a VM has already received it, the VM is destroyed and the
-  job fails before its first step.
+  or expires there. If a VM has already received it, no step of it runs and the VM
+  is destroyed.
 - Every decision is logged with the repository, the run and, for a refusal, the
   reason.
 - `carcer admit <run URL>` answers for a public run without running anything,

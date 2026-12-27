@@ -16,8 +16,9 @@ The rules live in a file on the Mac. carcer looks every run up at GitHub and
 takes a job only when the file admits its run. A run that cannot be looked up is
 refused.
 
-A VM asks again before the first step of the job it received, because GitHub
-may give a runner another job than the one it was started for.
+A VM's runner is held before the first step of the job it received until the
+host admits that job too, because GitHub may give a runner another job than the
+one it was started for.
 
 ## Alternatives considered
 
