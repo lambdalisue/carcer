@@ -66,6 +66,7 @@ type Config struct {
 const (
 	lookupAttempts = 5
 	removeTimeout  = 30 * time.Second
+	bootRetryDelay = time.Minute
 )
 
 var (
@@ -93,6 +94,15 @@ type task struct {
 	// VM was started for: GitHub hands a runner any job of the scale set.
 	request int64
 	started chan struct{} // closed when the VM has a job
+}
+
+func (t *task) hasJob() bool {
+	select {
+	case <-t.started:
+		return true
+	default:
+		return false
+	}
 }
 
 // New returns a Dispatcher.
@@ -194,6 +204,24 @@ func (d *Dispatcher) serve(ctx context.Context, log *slog.Logger, t *task, j sca
 
 	ctx, stop := context.WithTimeoutCause(ctx, d.JobTimeout, errTimeout)
 	defer stop()
+	for {
+		err := d.attempt(ctx, log, t)
+		if err == nil || ctx.Err() != nil || t.hasJob() {
+			return err
+		}
+		// Most likely other VMs hold the Mac's two places. The job stays
+		// ours meanwhile.
+		log.Warn("the VM did not come up", "reason", err, "retry_in", bootRetryDelay.String())
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-time.After(bootRetryDelay):
+		}
+	}
+}
+
+// attempt runs one VM until its job is over.
+func (d *Dispatcher) attempt(ctx context.Context, log *slog.Logger, t *task) error {
 	name := tart.Prefix + strings.ToLower(rand.Text()[:10])
 	d.mu.Lock()
 	d.vms[name] = t
@@ -209,19 +237,16 @@ func (d *Dispatcher) serve(ctx context.Context, log *slog.Logger, t *task, j sca
 		return err
 	}
 	defer func() {
-		select {
-		case <-t.started: // GitHub removes a runner that has had its job
-		default:
-			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), removeTimeout)
-			defer cancel()
-			remove(ctx)
+		if t.hasJob() {
+			return // GitHub removes a runner that has had its job
 		}
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), removeTimeout)
+		defer cancel()
+		remove(ctx)
 	}()
 
 	idle := time.AfterFunc(d.StartTimeout, func() {
-		select {
-		case <-t.started:
-		default:
+		if !t.hasJob() {
 			t.cancel(errNoJob)
 		}
 	})

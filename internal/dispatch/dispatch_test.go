@@ -28,6 +28,7 @@ type world struct {
 	started  []string
 	allowed  map[string]int64
 	removed  int
+	noRoom   int // VMs that still fail to start
 }
 
 // vms is locked: a VM may stop on a timer, with nothing ordering it after the read.
@@ -78,8 +79,13 @@ func (w *world) Register(context.Context, string) (string, func(context.Context)
 }
 
 func (w *world) vmRun(ctx context.Context, name, _ string) error {
-	ctx, cancel := context.WithCancel(ctx)
 	w.mu.Lock()
+	if w.noRoom > 0 {
+		w.noRoom--
+		w.mu.Unlock()
+		return errors.New("the number of VMs exceeds the system limit")
+	}
+	ctx, cancel := context.WithCancel(ctx)
 	w.live[name] = cancel
 	w.started = append(w.started, name)
 	w.peak = max(w.peak, len(w.live))
@@ -259,12 +265,10 @@ func TestNeverMoreVMsThanSlots(t *testing.T) {
 		if w.vms() != 2 || len(w.acquired) != 2 {
 			t.Fatalf("%d VMs, acquired %v; want two of each", w.vms(), w.acquired)
 		}
-		for range 5 {
-			for vm := range w.live {
-				w.live[vm]()
-				break
-			}
-			synctest.Wait()
+		for i := range int64(5) {
+			vm := w.started[i]
+			send(t, d, ctx, started(jobs[i], vm))
+			send(t, d, ctx, completed(jobs[i], vm))
 		}
 		if len(w.started) != 5 || w.peak != 2 {
 			t.Errorf("ran %d jobs with up to %d VMs", len(w.started), w.peak)
@@ -314,6 +318,23 @@ func TestAVMWithoutAJobIsGivenUp(t *testing.T) {
 		synctest.Wait()
 		if w.vms() != 0 || w.removed != 1 {
 			t.Errorf("%d VMs live, %d runners removed", w.vms(), w.removed)
+		}
+	})
+}
+
+func TestAVMThatFindsNoRoomIsTriedAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newWorld()
+		w.runs[42], w.noRoom = "me", 3
+		d, ctx := start(t, w, 1)
+		send(t, d, ctx, available(job(1, 42)))
+		if w.vms() != 0 {
+			t.Fatal("a VM runs although there was no room")
+		}
+		time.Sleep(5 * time.Minute)
+		synctest.Wait()
+		if w.vms() != 1 || len(w.acquired) != 1 {
+			t.Errorf("%d VMs, acquired %v", w.vms(), w.acquired)
 		}
 	})
 }
