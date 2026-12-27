@@ -30,6 +30,9 @@ exit 1
 HOOK
 chmod 700 "$dir/job-started.sh"
 
+# Tart's guest agent leaves /sbin out.
+export PATH="$PATH:/sbin"
+
 cd "$HOME/actions-runner"
 export ACTIONS_RUNNER_HOOK_JOB_STARTED="$dir/job-started.sh"
 ACTIONS_RUNNER_INPUT_JITCONFIG="$jit" exec ./run.sh

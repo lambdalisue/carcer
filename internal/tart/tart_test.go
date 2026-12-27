@@ -77,6 +77,21 @@ func TestRunnerGetsItsConfigurationAndTheVMIsDestroyed(t *testing.T) {
 	}
 }
 
+func TestTheRunnerFindsSystemCommands(t *testing.T) {
+	// What Tart's guest agent gives, seen on a real guest.
+	t.Setenv("PATH", "/bin:/usr/bin:/usr/sbin:/usr/local/bin:/opt/homebrew/bin")
+	f := newFake(t, `echo "$PATH" >"$FAKE_TART/path"`)
+	if err := f.Run(context.Background(), jobVM, "x"); err != nil {
+		t.Fatal(err)
+	}
+	got := ":" + strings.TrimSpace(f.read("path")) + ":"
+	for _, dir := range []string{"/sbin", "/opt/homebrew/bin"} {
+		if !strings.Contains(got, ":"+dir+":") {
+			t.Errorf("PATH lacks %s: %s", dir, got)
+		}
+	}
+}
+
 func TestGuestIsStartedCutOff(t *testing.T) {
 	f := newFake(t, "")
 	if err := f.Run(context.Background(), jobVM, "x"); err != nil {
